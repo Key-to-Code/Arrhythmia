@@ -1,7 +1,7 @@
 % Uses: Built-in websave() + Signal Processing Toolbox (resample) + serialport()
 clear; clc; close all;
 
-% --- Configuration ---
+% Configurations
 COM_PORT   = "COM4";
 BAUD_RATE  = 115200;
 ORIG_FS    = 360;        % Native MIT-BIH sampling rate (Hz)
@@ -12,7 +12,7 @@ DAT_URL    = 'https://physionet.org/files/mitdb/1.0.0/213.dat';
 WINDOW_SEC = 10;         % Live scrolling window (seconds)
 PLOT_EVERY = 16;         % Refresh plot every 16 samples (~16 FPS)
 
-% --- 1. Download & Decode Real MIT-BIH Record 213 (Lead MLII) ---
+% 1. Download & Decode Real MIT-BIH Record 213 (Lead MLII)
 if ~isfile(DAT_FILE)
     fprintf('[PhysioNet] Downloading real MIT-BIH Record 213 (~1.9 MB)...\n');
     websave(DAT_FILE, DAT_URL);
@@ -38,7 +38,7 @@ ecg_signal = resample(raw_mv, TARGET_FS, ORIG_FS);
 N = length(ecg_signal);
 fprintf('[Ready] Loaded %.1f minutes (%d samples) of real MIT-BIH ECG.\n', (N/TARGET_FS)/60, N);
 
-% --- 2. Setup Live Scrolling Plot ---
+% 2. Setup Live Scrolling Plot
 fig = figure('Name', 'Live MIT-BIH Record 213 -> STM32', ...
              'Color', [0.08 0.08 0.08], 'Position', [100, 100, 1100, 400]);
 ax = axes('Parent', fig, 'Color', [0.05 0.05 0.05], ...
@@ -55,7 +55,7 @@ t_buf   = nan(1, win_len);
 y_buf   = nan(1, win_len);
 h_line  = plot(ax, t_buf, y_buf, 'Color', [0.0 0.9 1.0], 'LineWidth', 1.3);
 
-% --- 3. Connect to STM32 via UART ---
+% 3. Connect to STM32 via UART
 fprintf('[UART] Connecting to STM32 on %s @ %d baud...\n', COM_PORT, BAUD_RATE);
 ser = [];
 try
@@ -68,8 +68,8 @@ catch ME
 end
 cleanupObj = onCleanup(@() clear("ser"));
 
-% --- 4. Stream Numeric Values Continuously at 256 Hz ---
-fprintf('[Live] Streaming numeric ECG values continuously @ %d Hz... (Close figure or Ctrl+C to stop)\n', TARGET_FS);
+% 4. Stream Numeric Values Continuously at 256 Hz
+fprintf('[Live] Streaming numeric ECG values continuously @ %d Hz...', TARGET_FS);
 
 idx = 1;
 sample_count = 0;
