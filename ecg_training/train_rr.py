@@ -1,5 +1,5 @@
 """
-train_rr.py - Train a 3-class hybrid CNN+RR ECG classifier on MIT-BIH.
+train_rr.py - Train a 5-class AAMI (N, V, S, F, Q) hybrid CNN+RR ECG classifier on MIT-BIH.
 
 Outputs written to <output_dir>/:
   ecg_hybrid.keras        Full Keras model (float32, keep for retraining)
@@ -27,8 +27,9 @@ SPLITS = {
     "validation": "104 100 105 111 200 223 230",
     "test":       "103 113 117 121 123 201 202 210 212 213 214 217 219 221 222 228 231 232 233 234",
 }
-GROUPS = ["NLRej", "VE", "AaJS"]   # 3-class: N, V, S
-LABELS = list("NVS")
+GROUPS = ["NLRej", "VE", "AaJS", "F", "/fQ"]   # 5-class AAMI: N, V, S, F, Q
+LABELS = list("NVSFQ")
+NUM_CLASSES = len(LABELS)
 
 # RR config (at 256 Hz after resampling from 360 Hz)
 RR_NORM    = 512    # normalisation constant in samples (~2 s); abs_byte = gap/512 * 255
@@ -197,10 +198,11 @@ def main():
         print("\n[wave_only] RR inputs fixed to 128/255 (neutral — ablation mode)")
 
     # Compute inverse-frequency class weights
-    counts  = np.bincount(y, minlength=3)
-    weights = (len(y) / (3 * counts)) ** args.weight_power
+    counts  = np.bincount(y, minlength=NUM_CLASSES)
+    weights = np.where(counts > 0, (len(y) / (NUM_CLASSES * np.maximum(counts, 1))) ** args.weight_power, 0.0)
     weights /= np.average(weights, weights=counts)   # mean-normalise so loss magnitude is stable
-    print(f"\nClass weights (power={args.weight_power}): N={weights[0]:.3f} V={weights[1]:.3f} S={weights[2]:.3f}")
+    weight_str = " ".join(f"{lbl}={w:.3f}" for lbl, w in zip(LABELS, weights))
+    print(f"\nClass weights (power={args.weight_power}): {weight_str}")
 
     # Save split and config manifest
     manifest = dict(
@@ -224,6 +226,12 @@ def main():
     x = L.Conv1D(16, 3, activation='relu', name='conv2')(x)
     x = L.BatchNormalization(name='bn2')(x)
     x = L.MaxPooling1D(8, name='pool2')(x)
+    # Squeeze-and-Excitation (channel attention)
+    se = L.GlobalAveragePooling1D(name='se_gap')(x)
+    se = L.Dense(4, activation='relu', name='se_fc1')(se)
+    se = L.Dense(16, activation='sigmoid', name='se_fc2')(se)
+    se = L.Reshape((1, 16), name='se_reshape')(se)
+    x  = L.Multiply(name='se_mul')([x, se])
     x = L.Dropout(0.2, name='drop1')(x)
     x = L.Flatten(name='flat')(x)
     x = L.Dense(16, activation='relu', name='dense16')(x)
@@ -234,7 +242,7 @@ def main():
     fused = L.Concatenate(name='fuse')([x, rr_scaled])
     # Output: 2-layer float32 fusion head (runs on STM32F4 FPU, NOT quantized)
     h = L.Dense(16, activation='relu', name='head_hidden')(fused)
-    out_probs = L.Dense(3, activation='softmax', name='out')(h)
+    out_probs = L.Dense(NUM_CLASSES, activation='softmax', name='out')(h)
 
     model = Model(inputs=[wave_in, rr_in], outputs=out_probs)
     model.compile(optimizer='adam', loss='sparse_categorical_crossentropy')
@@ -274,9 +282,9 @@ def main():
     fp32_preds = model.predict([Tw, Tr], verbose=0).argmax(1)
     results = {
         'fp32': dict(
-            report=classification_report(t, fp32_preds, target_names=LABELS,
-                                         output_dict=True, zero_division=0),
-            confusion=confusion_matrix(t, fp32_preds).tolist(),
+            report=classification_report(t, fp32_preds, labels=list(range(NUM_CLASSES)),
+                                         target_names=LABELS, output_dict=True, zero_division=0),
+            confusion=confusion_matrix(t, fp32_preds, labels=list(range(NUM_CLASSES))).tolist(),
         )
     }
 
@@ -287,7 +295,7 @@ def main():
     rng = np.random.default_rng(42)
     cal_idx = np.concatenate([
         rng.choice(np.flatnonzero(y == i), min(500, int(counts[i])), replace=False)
-        for i in range(3)
+        for i in range(NUM_CLASSES) if counts[i] > 0
     ])
 
     converter = tf.lite.TFLiteConverter.from_keras_model(trunk_model)
@@ -314,13 +322,13 @@ def main():
     W1_head = h_layer.get_weights()[0].astype(np.float32)    # (18, 16)
     b1_head = h_layer.get_weights()[1].astype(np.float32)    # (16,)
     head_layer = model.get_layer('out')
-    W2_head = head_layer.get_weights()[0].astype(np.float32) # (16, 3)
-    b2_head = head_layer.get_weights()[1].astype(np.float32) # (3,)
+    W2_head = head_layer.get_weights()[0].astype(np.float32) # (16, 5)
+    b2_head = head_layer.get_weights()[1].astype(np.float32) # (5,)
 
     def firmware_c_predict(Xw_b, Xr_b):
         """Python emulation of the STM32 two-stage inference:
         1. Quantize wave input → INT8 trunk → dequantize to 16 floats
-        2. Concat 2 scaled RR floats → 18→16 ReLU → 16→3 softmax on float32"""
+        2. Concat 2 scaled RR floats → 18→16 ReLU → 16→5 softmax on float32"""
         preds = []
         for xw, xr in zip(Xw_b, Xr_b):
             # Stage 1: INT8 trunk
@@ -341,14 +349,14 @@ def main():
 
     fw_preds = firmware_c_predict(Tw, Tr)
     results['firmware_c'] = dict(
-        report=classification_report(t, fw_preds, target_names=LABELS,
-                                     output_dict=True, zero_division=0),
-        confusion=confusion_matrix(t, fw_preds).tolist(),
+        report=classification_report(t, fw_preds, labels=list(range(NUM_CLASSES)),
+                                     target_names=LABELS, output_dict=True, zero_division=0),
+        confusion=confusion_matrix(t, fw_preds, labels=list(range(NUM_CLASSES))).tolist(),
     )
     fw_val_preds = firmware_c_predict(Vw, Vr)
     results['firmware_c_val'] = dict(
-        report=classification_report(v, fw_val_preds, target_names=LABELS,
-                                     output_dict=True, zero_division=0),
+        report=classification_report(v, fw_val_preds, labels=list(range(NUM_CLASSES)),
+                                     target_names=LABELS, output_dict=True, zero_division=0),
     )
 
     (out / 'test_metrics.json').write_text(json.dumps(results, indent=2))
@@ -360,7 +368,7 @@ def main():
     for mode in ('fp32', 'firmware_c'):
         r = results[mode]['report']
         print(f"\n  [{mode}]")
-        for cls in ('N', 'V', 'S', 'macro avg'):
+        for cls in (*LABELS, 'macro avg'):
             d = r[cls]
             print(f"    {cls:10s}  prec={d['precision']:.3f}  rec={d['recall']:.3f}  f1={d['f1-score']:.3f}  sup={int(d.get('support',0))}")
 
@@ -370,10 +378,10 @@ def main():
     fp32_val_preds = model.predict([Vw, Vr], batch_size=256, verbose=0).argmax(1)
     sample_idx = np.concatenate([
         np.flatnonzero((v == c) & (fp32_val_preds == c))[:4]
-        for c in range(3)
+        for c in range(NUM_CLASSES)
     ])
-    if len(sample_idx) < 12:
-        sample_idx = np.concatenate([np.flatnonzero(v == c)[:4] for c in range(3)])
+    if len(sample_idx) < 4 * NUM_CLASSES:
+        sample_idx = np.concatenate([np.flatnonzero(v == c)[:4] for c in range(NUM_CLASSES)])
     ok = export_rr_weights(
         tflite_path   = str(out / 'trunk_int8.tflite'),
         out_path      = str(out / 'rr_model.h'),
