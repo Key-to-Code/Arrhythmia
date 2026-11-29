@@ -31,9 +31,16 @@ typedef char rr_check_classes[(RR_NUM_CLASSES == ECG_NUM_CLASSES) ? 1 : -1];
 
 static int8_t bufA[RR_TRUNK_MAX_ACT];
 static int8_t bufB[RR_TRUNK_MAX_ACT];
+static int8_t bufSkip[RR_TRUNK_MAX_ACT];
 
-static const char *const CLASS_NAME[ECG_NUM_CLASSES]   = { "Normal (N)", "Ventricular (V)", "Supraventricular (S)" };
-static const char *const CLASS_LETTER[ECG_NUM_CLASSES] = { "N", "V", "S" };
+static const char *const CLASS_NAME[ECG_NUM_CLASSES]   = {
+    "Normal (N)",
+    "Ventricular (V)",
+    "Supraventricular (S)",
+    "Fusion (F)",
+    "Unknown (Q)"
+};
+static const char *const CLASS_LETTER[ECG_NUM_CLASSES] = { "N", "V", "S", "F", "Q" };
 
 const char *ecg_cnn_class_name(int cls)   { return (cls >= 0 && cls < ECG_NUM_CLASSES) ? CLASS_NAME[cls]   : "?"; }
 const char *ecg_cnn_class_letter(int cls) { return (cls >= 0 && cls < ECG_NUM_CLASSES) ? CLASS_LETTER[cls] : "?"; }
@@ -104,6 +111,39 @@ static void op_pool(const cnn_layer_t *L, const int8_t *x, int8_t *y) {
         }
 }
 
+static void op_gap(const cnn_layer_t *L, const int8_t *x, int8_t *y) {
+    const int T = L->in_len, C = L->in_ch;
+    for (int i = 0; i < T * C; i++) bufSkip[i] = x[i];
+    const float m = L->in_scale / L->out_scale;
+    for (int c = 0; c < C; c++) {
+        int32_t sum = 0;
+        for (int t = 0; t < T; t++) sum += (int32_t)x[t * C + c];
+        const float mean_q = (float)sum / (float)T - (float)L->in_zp;
+        y[c] = requant(mean_q * m, L->out_zp);
+    }
+}
+
+static void op_sigmoid(const cnn_layer_t *L, const int8_t *x, int8_t *y) {
+    const int n = L->out_len * L->out_ch;
+    for (int i = 0; i < n; i++) {
+        const float xf = ((float)x[i] - (float)L->in_zp) * L->in_scale;
+        const float s  = 1.0f / (1.0f + fast_expf(-xf));
+        y[i] = requant(s / L->out_scale, L->out_zp);
+    }
+}
+
+static void op_se_mul(const cnn_layer_t *L, const int8_t *x, int8_t *y) {
+    const int T = L->out_len, C = L->out_ch;
+    const float m = (L->c_scale * L->in_scale) / L->out_scale;
+    for (int t = 0; t < T; t++) {
+        for (int c = 0; c < C; c++) {
+            const float a = (float)bufSkip[t * C + c] - (float)L->c_zp;
+            const float b = (float)x[c] - (float)L->in_zp;
+            y[t * C + c] = requant(a * b * m, L->out_zp);
+        }
+    }
+}
+
 static const int8_t *run_layers(const cnn_layer_t *layers, int num_layers, const int8_t *input) {
     const int8_t *src = input;
     int8_t *dst = bufA;
@@ -111,10 +151,13 @@ static const int8_t *run_layers(const cnn_layer_t *layers, int num_layers, const
         const cnn_layer_t *L = &layers[i];
         switch (L->type) {
             case CNN_OP_CONV:
-            case CNN_OP_FC:   op_conv(L, src, dst);        break;
-            case CNN_OP_MUL:  op_muladd(L, src, dst, 1);   break;
-            case CNN_OP_ADD:  op_muladd(L, src, dst, 0);   break;
-            case CNN_OP_POOL: op_pool(L, src, dst);        break;
+            case CNN_OP_FC:      op_conv(L, src, dst);        break;
+            case CNN_OP_MUL:     op_muladd(L, src, dst, 1);   break;
+            case CNN_OP_ADD:     op_muladd(L, src, dst, 0);   break;
+            case CNN_OP_POOL:    op_pool(L, src, dst);        break;
+            case CNN_OP_GAP:     op_gap(L, src, dst);         break;
+            case CNN_OP_SIGMOID: op_sigmoid(L, src, dst);     break;
+            case CNN_OP_SE_MUL:  op_se_mul(L, src, dst);      break;
         }
         src = dst;
         dst = (dst == bufA) ? bufB : bufA;
@@ -129,7 +172,7 @@ static const int8_t *run_layers(const cnn_layer_t *layers, int num_layers, const
  * ecg_cnn_predict_rr() - Two-stage hybrid inference.
  *
  * Stage 1: Run the INT8 CNN trunk (rr_trunk_layers) -> 16 INT8 features -> float32.
- * Stage 2: Concatenate 2 scaled RR features -> 18->16 ReLU -> 16->3 softmax on FPU.
+ * Stage 2: Concatenate 2 scaled RR features -> 18->16 ReLU -> 16->5 softmax on FPU.
  */
 int ecg_cnn_predict_rr(const int8_t *input, uint8_t rr_abs, uint8_t rr_rel,
                        float probs_out[ECG_NUM_CLASSES]) {

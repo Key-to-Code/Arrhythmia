@@ -8,7 +8,7 @@
 
 #include <stdint.h>
 
-#define ECG_NUM_CLASSES 3
+#define ECG_NUM_CLASSES 5
 #define ECG_BEAT_LEN    250     /* samples per beat window fed to the network */
 
 #ifndef ECG_CLASS_T_DEFINED
@@ -16,11 +16,22 @@
 typedef enum {
     ECG_CLASS_NORMAL           = 0,
     ECG_CLASS_VENTRICULAR      = 1,
-    ECG_CLASS_SUPRAVENTRICULAR = 2
+    ECG_CLASS_SUPRAVENTRICULAR = 2,
+    ECG_CLASS_FUSION           = 3,
+    ECG_CLASS_UNKNOWN          = 4
 } ecg_class_t;
 #endif
 
-typedef enum { CNN_OP_CONV = 0, CNN_OP_MUL, CNN_OP_ADD, CNN_OP_POOL, CNN_OP_FC } cnn_op_t;
+typedef enum {
+    CNN_OP_CONV = 0,
+    CNN_OP_MUL,
+    CNN_OP_ADD,
+    CNN_OP_POOL,
+    CNN_OP_FC,
+    CNN_OP_GAP,
+    CNN_OP_SIGMOID,
+    CNN_OP_SE_MUL
+} cnn_op_t;
 
 /* One layer descriptor (filled by the generated ecg_cnn_weights.h).
  * Activations are laid out [time][channel] (channel fastest). FC is stored as
@@ -44,6 +55,6 @@ float  ecg_cnn_selftest_maxdiff(void);              /* worst |prob - TFLite prob
 
 /* Class labels, so firmware, OLED and telemetry all use the same strings */
 const char *ecg_cnn_class_name(int cls);            /* "Normal (N)", "Ventricular (V)", ...  */
-const char *ecg_cnn_class_letter(int cls);          /* "N", "V", "S"                         */
+const char *ecg_cnn_class_letter(int cls);          /* "N", "V", "S", "F", "Q"               */
 
 #endif

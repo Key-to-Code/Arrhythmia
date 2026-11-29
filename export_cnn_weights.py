@@ -15,9 +15,11 @@ import argparse
 import sys
 import numpy as np
 
-COMPUTE = {'CONV_2D': 'conv', 'FULLY_CONNECTED': 'fc', 'MUL': 'mul', 'ADD': 'add', 'MAX_POOL_2D': 'pool'}
+COMPUTE = {'CONV_2D': 'conv', 'FULLY_CONNECTED': 'fc', 'MUL': 'mul', 'ADD': 'add',
+           'MAX_POOL_2D': 'pool', 'MEAN': 'gap', 'LOGISTIC': 'sigmoid'}
 LAYOUT_ONLY = {'RESHAPE', 'EXPAND_DIMS', 'SQUEEZE', 'SOFTMAX', 'SHAPE', 'STRIDED_SLICE', 'PACK'}
-OPCODE = {'conv': 'CNN_OP_CONV', 'mul': 'CNN_OP_MUL', 'add': 'CNN_OP_ADD', 'pool': 'CNN_OP_POOL', 'fc': 'CNN_OP_FC'}
+OPCODE = {'conv': 'CNN_OP_CONV', 'mul': 'CNN_OP_MUL', 'add': 'CNN_OP_ADD', 'pool': 'CNN_OP_POOL',
+          'fc': 'CNN_OP_FC', 'gap': 'CNN_OP_GAP', 'sigmoid': 'CNN_OP_SIGMOID', 'se_mul': 'CNN_OP_SE_MUL'}
 
 
 # ----------------------------------------------------------------- reference engine (mirrors ecg_cnn.c)
@@ -30,6 +32,7 @@ def _req(v, zp):
 def ref_forward(layers, x):
     """Numpy twin of the C engine. x: int8 (250,) -> int8 logits."""
     a = np.asarray(x, np.int8).reshape(-1)
+    skip = None
     f32 = np.float32
     for L in layers:
         t = L['type']
@@ -57,6 +60,21 @@ def ref_forward(layers, x):
             C, k = L['out_ch'], L['k']
             x2 = a.reshape(-1, C)[:L['out_len'] * k].reshape(L['out_len'], k, C)
             a = x2.max(axis=1).astype(np.int8).reshape(-1)
+        elif t == 'gap':
+            skip = a.copy()
+            x2 = a.reshape(L['in_len'], L['in_ch']).astype(f32)
+            mean_q = x2.mean(axis=0) - f32(L['in_zp'])
+            a = _req(mean_q * (f32(L['in_scale']) / f32(L['out_scale'])), L['out_zp']).reshape(-1)
+        elif t == 'sigmoid':
+            xf = (a.astype(f32) - f32(L['in_zp'])) * f32(L['in_scale'])
+            s = f32(1.0) / (f32(1.0) + np.exp(-np.clip(xf, -88.0, 88.0)))
+            a = _req(s / f32(L['out_scale']), L['out_zp']).reshape(-1)
+        elif t == 'se_mul':
+            C = L['out_ch']
+            sk = skip.reshape(L['out_len'], C).astype(f32) - f32(L['c_zp'])
+            se = a.reshape(1, C).astype(f32) - f32(L['in_zp'])
+            m = (f32(L['c_scale']) * f32(L['in_scale'])) / f32(L['out_scale'])
+            a = _req(sk * se * m, L['out_zp']).reshape(-1)
     return a
 
 
@@ -67,10 +85,10 @@ def softmax(q, scale, zp):
 
 
 # ----------------------------------------------------------------- model sanity checks
-BEAT_LEN, NUM_CLASSES = 250, 3
+BEAT_LEN, NUM_CLASSES = 250, 5
 # (type, out_len, out_ch) of the compute layers in the report's model; BN shows up as MUL+ADD and is skipped here
 REPORT_ARCH = [('conv', 248, 16), ('pool', 124, 16), ('conv', 122, 32),
-               ('pool', 30, 32), ('fc', 1, 16), ('fc', 1, 3)]
+               ('pool', 30, 32), ('fc', 1, 16), ('fc', 1, 5)]
 
 
 def count_macs(layers):
@@ -82,7 +100,7 @@ def check_model(layers):
     n_in = layers[0]['in_len'] * layers[0]['in_ch']
     assert n_in == BEAT_LEN, f"model input is {n_in} samples, firmware feeds {BEAT_LEN}"
     assert layers[-1]['out_len'] * layers[-1]['out_ch'] == NUM_CLASSES, \
-        f"model has {layers[-1]['out_ch']} outputs, firmware expects {NUM_CLASSES} classes (N/V/S)"
+        f"model has {layers[-1]['out_ch']} outputs, firmware expects {NUM_CLASSES} classes (N/V/S/F/Q)"
     got = [(L['type'], L['out_len'], L['out_ch']) for L in layers if L['type'] not in ('mul', 'add')]
     if got != REPORT_ARCH:
         print("[export] NOTE: layer stack differs from the report model")
