@@ -234,14 +234,14 @@ def main():
     x  = L.Multiply(name='se_mul')([x, se])
     x = L.Dropout(0.2, name='drop1')(x)
     x = L.Flatten(name='flat')(x)
-    x = L.Dense(16, activation='relu', name='dense16')(x)
+    x = L.Dense(8, activation='relu', name='dense16')(x)
     x = L.Dropout(0.2, name='drop2')(x)
 
-    # Fusion: 16 waveform features + 2 scaled RR features = 18-dim vector
+    # Fusion: 8 waveform features + 2 scaled RR features = 10-dim vector
     rr_scaled = L.Rescaling(4.0, offset=-2.0, name='rr_scale')(rr_in)
     fused = L.Concatenate(name='fuse')([x, rr_scaled])
     # Output: 2-layer float32 fusion head (runs on STM32F4 FPU, NOT quantized)
-    h = L.Dense(16, activation='relu', name='head_hidden')(fused)
+    h = L.Dense(8, activation='relu', name='head_hidden')(fused)
     out_probs = L.Dense(NUM_CLASSES, activation='softmax', name='out')(h)
 
     model = Model(inputs=[wave_in, rr_in], outputs=out_probs)
