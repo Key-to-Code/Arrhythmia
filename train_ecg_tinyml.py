@@ -11,7 +11,7 @@ Reference Paper:
 
 Features:
   1. MIT-BIH Arrhythmia Database automatic download (via wfdb) & parsing.
-  2. AAMI 3-class mapping: Normal (N), Ventricular (V), Supraventricular (S).
+  2. AAMI 5-class mapping: Normal (N), Ventricular (V), Supraventricular (S), Fusion (F), Unknown/Paced (Q).
   3. Preprocessing:
      - 4th-order digital Butterworth bandpass filter (0.5 Hz - 40 Hz, zero-phase).
      - R-peak centered windowing: 250 samples (125 pre-peak, 125 post-peak).
@@ -61,13 +61,18 @@ except ImportError:
 
 
 # ==============================================================================
-# 1. CONSTANTS & AAMI 3-CLASS DEFINITIONS
+# 1. CONSTANTS & AAMI 5-CLASS DEFINITIONS
 # ==============================================================================
-CLASS_NAMES = ['Normal (N)', 'Ventricular (V)', 'Supraventricular (S)']
-NUM_CLASSES = 3
+CLASS_NAMES = [
+    'Normal (N)',
+    'Ventricular (V)',
+    'Supraventricular (S)',
+    'Fusion (F)',
+    'Unknown (Q)',
+]
+NUM_CLASSES = 5
 
-# Mapping of MIT-BIH heartbeat annotations to 3 target classes
-# Follows AAMI standard grouped into N, V, S as defined in paper Section 2.1 & 2.2.3
+# Mapping of MIT-BIH heartbeat annotations to 5 AAMI EC57 target classes
 AAMI_MAPPING = {
     # Normal Group (N) -> Class 0
     'N': 0,  # Normal beat
@@ -75,17 +80,25 @@ AAMI_MAPPING = {
     'R': 0,  # Right bundle branch block beat
     'e': 0,  # Atrial escape beat
     'j': 0,  # Nodal (junctional) escape beat
-    
+
     # Ventricular Group (V) -> Class 1
     'V': 1,  # Premature ventricular contraction (PVC)
     'E': 1,  # Ventricular escape beat
     '!': 1,  # Ventricular flutter wave
-    
+
     # Supraventricular Group (S) -> Class 2
     'A': 2,  # Atrial premature beat (APC)
     'a': 2,  # Aberrated atrial premature beat
     'J': 2,  # Nodal (junctional) premature beat
     'S': 2,  # Supraventricular premature or ectopic beat
+
+    # Fusion Group (F) -> Class 3
+    'F': 3,  # Fusion of ventricular and normal beat
+
+    # Unknown / Paced Group (Q) -> Class 4
+    '/': 4,  # Paced beat
+    'f': 4,  # Fusion of paced and normal beat
+    'Q': 4,  # Unclassifiable beat
 }
 
 # Standard MIT-BIH 48 records
@@ -178,6 +191,20 @@ def generate_synthetic_heartbeat(fs=360.0, beat_type='N', window_size=250):
         ecg -= 0.20 * np.exp(-((t - 0.03) ** 2) / (2 * 0.010 ** 2))
         ecg += 0.25 * np.exp(-((t - 0.18) ** 2) / (2 * 0.045 ** 2))
 
+    elif beat_type == 'F':
+        # Fusion beat: blend of Normal P-wave with widened QRS morphology
+        ecg += 0.10 * np.exp(-((t + 0.15) ** 2) / (2 * 0.020 ** 2))
+        ecg -= 0.22 * np.exp(-((t + 0.04) ** 2) / (2 * 0.020 ** 2))
+        ecg += 1.10 * np.exp(-((t - 0.00) ** 2) / (2 * 0.026 ** 2))
+        ecg -= 0.40 * np.exp(-((t - 0.05) ** 2) / (2 * 0.030 ** 2))
+        ecg += 0.15 * np.exp(-((t - 0.22) ** 2) / (2 * 0.050 ** 2))
+
+    elif beat_type == 'Q':
+        # Paced / Unknown beat: sharp pacing spike followed by broad ventricular complex
+        ecg += 0.85 * np.exp(-((t + 0.08) ** 2) / (2 * 0.004 ** 2))
+        ecg += 0.90 * np.exp(-((t - 0.01) ** 2) / (2 * 0.032 ** 2))
+        ecg -= 0.50 * np.exp(-((t - 0.07) ** 2) / (2 * 0.040 ** 2))
+
     # Add subtle physiological baseline wander and high-frequency muscle noise
     noise = 0.02 * np.sin(2 * np.pi * 0.3 * t) + 0.015 * np.random.randn(window_size)
     ecg += noise
@@ -193,7 +220,7 @@ def generate_synthetic_dataset(num_samples_per_class=1200, fs=360.0, window_size
     print(f"\n[INFO] Generating synthetic ECG dataset ({num_samples_per_class} samples per class)...")
     X = []
     y = []
-    for cls_idx, b_type in enumerate(['N', 'V', 'S']):
+    for cls_idx, b_type in enumerate(['N', 'V', 'S', 'F', 'Q']):
         for _ in range(num_samples_per_class):
             sample = generate_synthetic_heartbeat(fs=fs, beat_type=b_type, window_size=window_size)
             X.append(sample)
@@ -531,8 +558,8 @@ def train_and_evaluate(X, y, args):
     ax.set(
         xticks=np.arange(NUM_CLASSES),
         yticks=np.arange(NUM_CLASSES),
-        xticklabels=['(N)', '(V)', '(S)'],
-        yticklabels=['Normal (N)', 'Ventricular (V)', 'Supraventricular (S)'],
+        xticklabels=['(N)', '(V)', '(S)', '(F)', '(Q)'],
+        yticklabels=CLASS_NAMES,
         title='Normalized Confusion Matrix',
         ylabel='True Label',
         xlabel='Predicted Label'
@@ -692,25 +719,33 @@ def quantize_and_export_tinyml(model, X_train, X_test, y_test, y_fp32_preds, out
         f.write("#include <stdint.h>\n\n")
         f.write("// Model Architecture & Metadata\n")
         f.write(f"#define ECG_MODEL_INPUT_SIZE         250\n")
-        f.write(f"#define ECG_MODEL_NUM_CLASSES        3\n")
+        f.write(f"#define ECG_MODEL_NUM_CLASSES        {NUM_CLASSES}\n")
         f.write(f"#define ECG_MODEL_CLASS_NORMAL       0  // 'N'\n")
         f.write(f"#define ECG_MODEL_CLASS_VENTRICULAR  1  // 'V'\n")
-        f.write(f"#define ECG_MODEL_CLASS_SUPRAVENT    2  // 'S'\n\n")
+        f.write(f"#define ECG_MODEL_CLASS_SUPRAVENT    2  // 'S'\n")
+        f.write(f"#define ECG_MODEL_CLASS_FUSION       3  // 'F'\n")
+        f.write(f"#define ECG_MODEL_CLASS_UNKNOWN      4  // 'Q'\n\n")
         f.write("// Arrhythmia Class Types & Labels\n")
         f.write("typedef enum {\n")
         f.write("    ECG_CLASS_NORMAL           = 0,  // 'N': Normal sinus rhythm\n")
         f.write("    ECG_CLASS_VENTRICULAR      = 1,  // 'V': Premature Ventricular Contraction (PVC)\n")
-        f.write("    ECG_CLASS_SUPRAVENTRICULAR = 2   // 'S': Supraventricular premature beat\n")
+        f.write("    ECG_CLASS_SUPRAVENTRICULAR = 2,  // 'S': Supraventricular premature beat\n")
+        f.write("    ECG_CLASS_FUSION           = 3,  // 'F': Fusion of ventricular and normal beat\n")
+        f.write("    ECG_CLASS_UNKNOWN          = 4   // 'Q': Unclassifiable / Paced beat\n")
         f.write("} ecg_class_t;\n\n")
         f.write("static const char *const ECG_CLASS_NAMES[] = {\n")
         f.write("    \"Normal (N)\",\n")
         f.write("    \"Ventricular (V)\",\n")
-        f.write("    \"Supraventricular (S)\"\n")
+        f.write("    \"Supraventricular (S)\",\n")
+        f.write("    \"Fusion (F)\",\n")
+        f.write("    \"Unknown (Q)\"\n")
         f.write("};\n\n")
         f.write("static const char *const ECG_CLASS_SHORT[] = {\n")
         f.write("    \"N\",\n")
         f.write("    \"V\",\n")
-        f.write("    \"S\"\n")
+        f.write("    \"S\",\n")
+        f.write("    \"F\",\n")
+        f.write("    \"Q\"\n")
         f.write("};\n\n")
         f.write("// Quantization Parameters (INT8)\n")
         f.write(f"#define ECG_INPUT_SCALE              {input_scale:.8f}f\n")

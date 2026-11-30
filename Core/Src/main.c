@@ -48,10 +48,14 @@ volatile const char* watch_className    = "Normal (N)";
 volatile float       watch_prob_N       = 1.0f;
 volatile float       watch_prob_V       = 0.0f;
 volatile float       watch_prob_S       = 0.0f;
+volatile float       watch_prob_F       = 0.0f;
+volatile float       watch_prob_Q       = 0.0f;
 volatile uint32_t    watch_inferenceUs  = 0;
 volatile uint32_t    watch_totalBeats   = 0;
 volatile uint32_t    watch_ventBeats    = 0;
 volatile uint32_t    watch_supraBeats   = 0;
+volatile uint32_t    watch_fusionBeats  = 0;
+volatile uint32_t    watch_unknownBeats = 0;
 volatile uint32_t    watch_fifoOverflows = 0;
 volatile bool        watch_leadOff      = false;
 
@@ -904,6 +908,8 @@ void process_beat_inference(void) {
     watch_prob_N    = probs[0];
     watch_prob_V    = probs[1];
     watch_prob_S    = probs[2];
+    watch_prob_F    = probs[3];
+    watch_prob_Q    = probs[4];
     watch_totalBeats++;
 
     if (pred == ECG_CLASS_VENTRICULAR) {
@@ -912,6 +918,12 @@ void process_beat_inference(void) {
         GPIOC->BSRR = (1UL << 13);           // LED OFF (active LOW)
     } else if (pred == ECG_CLASS_SUPRAVENTRICULAR) {
         watch_supraBeats++;
+        arrhythmia  = true;
+    } else if (pred == ECG_CLASS_FUSION) {
+        watch_fusionBeats++;
+        arrhythmia  = true;
+    } else if (pred == ECG_CLASS_UNKNOWN) {
+        watch_unknownBeats++;
         arrhythmia  = true;
     } else {
         arrhythmia  = false;
